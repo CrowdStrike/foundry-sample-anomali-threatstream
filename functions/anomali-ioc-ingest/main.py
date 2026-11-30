@@ -588,19 +588,22 @@ def fetch_iocs_from_anomali(
                             retry_after = int(retry_after_header)
                         except (ValueError, TypeError):
                             # If not an integer, fall back to exponential backoff
-                            retry_after = 5 * (2 ** attempt) + random.uniform(0, 2)
+                            retry_after = min(5 * (2 ** attempt) + random.uniform(0, 2), 60)
                     else:
                         # No Retry-After header, use exponential backoff with jitter
-                        retry_after = 5 * (2 ** attempt) + random.uniform(0, 2)
+                        retry_after = min(5 * (2 ** attempt) + random.uniform(0, 2), 60)
 
+                    if deadline:
+                        remaining = deadline - time.time()
+                        if remaining <= 0 or retry_after >= remaining:
+                            raise APIIntegrationError(
+                                f"Rate limited ({rate_limit_message}); "
+                                "not enough time left to retry before the function deadline"
+                            )
                     logger.warning(
                         f"Rate limited ({rate_limit_message}), retrying in "
                         f"{retry_after:.1f}s (attempt {attempt + 1}/{max_retries})"
                     )
-                    if deadline and time.time() >= deadline:
-                        raise AnomaliFunctionError(
-                            "Anomali API fetch aborted: function deadline reached"
-                        )
                     time.sleep(retry_after)
                     continue
 
@@ -610,20 +613,26 @@ def fetch_iocs_from_anomali(
 
             # Handle retryable server errors (500, 503) with exponential backoff
             if response["status_code"] in (500, 503):
+                error_message = response.get("body", {}).get("errors", "Unknown error")
                 if attempt < max_retries:
-                    retry_after = 5 * (2 ** attempt) + random.uniform(0, 2)
+                    # Cap the backoff the same way _call_with_retry does (max_backoff=60)
+                    retry_after = min(5 * (2 ** attempt) + random.uniform(0, 2), 60)
+                    if deadline:
+                        remaining = deadline - time.time()
+                        if remaining <= 0 or retry_after >= remaining:
+                            raise APIIntegrationError(
+                                f"Server error (HTTP {response['status_code']}): {error_message}; "
+                                "not enough time left to retry before the function deadline"
+                            )
                     logger.warning(
-                        f"Server error (HTTP {response['status_code']}), retrying in "
-                        f"{retry_after:.1f}s (attempt {attempt + 1}/{max_retries})"
+                        f"Server error (HTTP {response['status_code']}): {error_message}, "
+                        f"retrying in {retry_after:.1f}s (attempt {attempt + 1}/{max_retries})"
                     )
-                    if deadline and time.time() >= deadline:
-                        raise AnomaliFunctionError(
-                            "Anomali API fetch aborted: function deadline reached"
-                        )
                     time.sleep(retry_after)
                     continue
                 raise APIIntegrationError(
-                    f"Server error (HTTP {response['status_code']}) after {max_retries} retries"
+                    f"Server error (HTTP {response['status_code']}) after {max_retries} "
+                    f"retries: {error_message}"
                 )
 
             if response["status_code"] not in [200, 207]:
@@ -646,12 +655,16 @@ def fetch_iocs_from_anomali(
             raise
         except Exception as e:
             if attempt < max_retries:
+                retry_after = 1 + attempt
                 logger.warning(f"Error on attempt {attempt + 1}: {str(e)}, retrying...")
-                if deadline and time.time() >= deadline:
-                    raise AnomaliFunctionError(
-                        "Anomali API fetch aborted: function deadline reached"
-                    ) from e
-                time.sleep(1 + attempt)  # Progressive delay for other errors
+                if deadline:
+                    remaining = deadline - time.time()
+                    if remaining <= 0 or retry_after >= remaining:
+                        raise APIIntegrationError(
+                            f"Anomali API fetch aborted: {str(e)}; "
+                            "not enough time left to retry before the function deadline"
+                        ) from e
+                time.sleep(retry_after)  # Progressive delay for other errors
                 continue
 
             logger.error(

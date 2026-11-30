@@ -1231,6 +1231,9 @@ func fetchIOCsFromAnomali(ctx context.Context, falconClient *client.CrowdStrikeA
 									if code, ok := errMap["code"].(float64); ok && int(code) == http.StatusTooManyRequests {
 										if attempt < maxRetries {
 											backoffBase := 5 * (1 << uint(attempt))
+											if backoffBase > 60 {
+												backoffBase = 60
+											}
 											retryAfter := float64(backoffBase) + rand.Float64()*2
 											logger.Warn("Rate limited (207 Multi-Status), retrying", "retry_after", retryAfter)
 											select {
@@ -1254,6 +1257,9 @@ func fetchIOCsFromAnomali(ctx context.Context, falconClient *client.CrowdStrikeA
 				if apiErr.Code == http.StatusTooManyRequests {
 					if attempt < maxRetries {
 						backoffBase := 5 * (1 << uint(attempt))
+						if backoffBase > 60 {
+							backoffBase = 60
+						}
 						retryAfter := float64(backoffBase) + rand.Float64()*2
 						logger.Warn("Rate limited, retrying", "error", err, "retry_after", retryAfter, "attempt", attempt+1)
 						select {
@@ -1270,6 +1276,9 @@ func fetchIOCsFromAnomali(ctx context.Context, falconClient *client.CrowdStrikeA
 			// For other errors, retry with backoff
 			if attempt < maxRetries {
 				backoffBase := 5 * (1 << uint(attempt))
+				if backoffBase > 60 {
+					backoffBase = 60
+				}
 				retryAfter := float64(backoffBase) + rand.Float64()*2
 				logger.Warn("API call failed, retrying", "error", err, "retry_after", retryAfter)
 				select {
@@ -1295,6 +1304,9 @@ func fetchIOCsFromAnomali(ctx context.Context, falconClient *client.CrowdStrikeA
 						if code, ok := errMap["code"].(float64); ok && int(code) == http.StatusTooManyRequests {
 							if attempt < maxRetries {
 								backoffBase := 5 * (1 << uint(attempt))
+								if backoffBase > 60 {
+									backoffBase = 60
+								}
 								retryAfter := float64(backoffBase) + rand.Float64()*2
 								logger.Warn("Rate limited (207 Multi-Status), retrying", "retry_after", retryAfter)
 								// Context-aware sleep - allows cancellation during backoff
