@@ -4,7 +4,7 @@ Provides automated threat intelligence ingestion from Anomali ThreatStream APIs 
 
 ## Prerequisites
 
-- **Subscriptions**: Falcon Foundry and Falcon Next-Gen SIEM
+- **Subscriptions**: Falcon Next-Gen SIEM
 - **Access**: App Developer or Falcon Administrator role
 - **Credentials**: Anomali ThreatStream API key
 
