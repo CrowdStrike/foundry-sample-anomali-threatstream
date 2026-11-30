@@ -155,14 +155,14 @@ The server-side deduplication architecture eliminates the need to download or st
 - Checks if the filename appears in the response's `resources` list
 - Returns `Set[str]` of filenames that exist in NGSIEM
 - HTTP 404 / missing from resources indicates the file doesn't exist (not an error)
-- Retries transient errors (429/500/503)
+- Retries transient errors (429/500/502/503/504)
 
 **`upload_entries_to_ngsiem(csv_files, repository, existing_files, logger)`**:
 - Reads the new-rows-only CSV from `/tmp`
 - For existing files: calls `ngsiem.update_lookup_file_entries(update_mode="update", key_columns=<primary>, ignore_case="false")`
 - For new files: calls `ngsiem.update_lookup_file_entries(update_mode="append")`
 - Server handles matching on key column and replacing existing rows with updated versions
-- Retries transient errors (429/500/503)
+- Retries transient errors (429/500/502/503/504)
 
 **`upload_csv_files_to_ngsiem(csv_files, repository, logger, existing_files)`**:
 - Router function that selects the upload strategy:
@@ -331,15 +331,17 @@ This prioritization ensures proper token advancement and prevents missing or dup
 
 ## Rate Limiting & Retry
 
-**Anomali API Rate Limiting**:
-- Detects HTTP 429 responses (direct) and 207 Multi-Status with embedded 429 errors
-- Respects `Retry-After` header when present
-- Falls back to exponential backoff with jitter: `5 * 2^attempt + random(0, 2)` seconds
-- Maximum 5 retries before failing
+**Anomali API Retry**:
+- Retries HTTP 429 (direct or embedded in a 207 Multi-Status) up to 5 times
+- Retries transient server errors (HTTP 500, 502, 503, 504) up to 2 times, so a page that keeps failing doesn't use up the multi-page fetch time budget. A 207 with an embedded 5xx is retried only when it has no `objects`.
+- Fails immediately on other statuses (400, 401, 403, 404, ...), with the upstream error message
+- Respects an integer `Retry-After` header when present
+- Falls back to exponential backoff with jitter, capped at 60s: Python uses `min(5 * 2^attempt + random(0, 2), 60)` seconds, Go uses `min(5 * 2^attempt, 60) + random(0, 2)` seconds
+- Python checks the function deadline before each backoff and fails instead of sleeping past it
 
-**NGSIEM Centralized Retry **:
+**NGSIEM Centralized Retry**:
 All NGSIEM API calls (metadata checks, uploads, collection writes) share a single retry helper:
-- Retryable status codes: HTTP 429, 500, and 503
+- Retryable status codes: HTTP 429, 500, 502, 503, and 504
 - Exponential backoff: 5s, 10s, 20s, 40s, 60s (capped at `max_backoff=60`)
 - Maximum 5 attempts by default
 

@@ -64,6 +64,13 @@ FUNC = Function.instance()
 # retry loops abort gracefully before the platform kills the process.
 FUNCTION_TIMEOUT = 14 * 60  # seconds
 
+# Transient server errors from Anomali or the API Integration proxy.
+RETRYABLE_SERVER_ERRORS = (500, 502, 503, 504)
+
+# Server errors get fewer retries than rate limits so a page that keeps failing
+# doesn't use up most of the multi-page fetch time budget waiting on backoff.
+MAX_SERVER_ERROR_RETRIES = 2
+
 # Fields used by process_iocs_to_csv and cursor tracking
 _IOC_KEEP_FIELDS = frozenset({
     "itype", "ip", "value", "confidence", "threat_type",
@@ -127,13 +134,12 @@ def _is_retryable_response(response: Any) -> bool:
 
     Retryable conditions:
     - HTTP 429 (rate limited)
-    - HTTP 500 (internal server error / proxy error)
-    - HTTP 503 (service unavailable)
+    - HTTP 500, 502, 503, 504 (transient server or proxy errors)
     """
     if not isinstance(response, dict):
         return False
     status_code = response.get("status_code", 0)
-    return status_code in (429, 500, 503)
+    return status_code == 429 or status_code in RETRYABLE_SERVER_ERRORS
 
 
 def _call_with_retry(api_call, logger: Logger, description: str,
@@ -529,6 +535,18 @@ def fetch_iocs_multi_page(
         current_params["search_after"] = page_next_token
 
     return all_iocs, last_meta, None
+def _retry_after_seconds(response: Dict[str, Any], attempt: int) -> float:
+    """Seconds to wait before retrying: the Retry-After header if it's an integer,
+    otherwise exponential backoff with jitter, capped at 60s like _call_with_retry."""
+    retry_after_header = response.get("headers", {}).get("Retry-After")
+    if retry_after_header:
+        try:
+            return int(retry_after_header)
+        except (ValueError, TypeError):
+            pass  # HTTP-date or garbage: fall back to exponential backoff
+    return min(5 * (2 ** attempt) + random.uniform(0, 2), 60)
+
+
 def fetch_iocs_from_anomali(
         api_integrations: APIIntegrations,
         params: Dict[str, Any],
@@ -554,84 +572,67 @@ def fetch_iocs_from_anomali(
 
             logger.info(f"Anomali API response status: {response["status_code"]}")
 
-            # Check for rate limiting in multiple formats
+            # Decide whether this response is a transient error worth retrying:
+            # a rate limit (429) or a server error (5xx), either as the top-level
+            # status or embedded in a 207 Multi-Status response.
+            status_code = response["status_code"]
+            body = response.get("body", {})
             is_rate_limited = False
-            rate_limit_message = ""
+            server_error_code = 0
+            error_message = ""
 
-            # Direct 429 status
-            if response["status_code"] == 429:
+            if status_code == 429:
                 is_rate_limited = True
-                rate_limit_message = response.get("body", {}).get("errors", "Rate limit exceeded")
-
-            # Check for 207 Multi-Status with embedded 429 errors
-            elif response["status_code"] == 207:
-                error_body = response.get("body", {})
-                errors = error_body.get("errors", [])
-
-                # Check if any embedded error is a 429
-                for error in errors:
-                    if isinstance(error, dict) and error.get("code") == 429:
+                error_message = body.get("errors", "Rate limit exceeded")
+            elif status_code in RETRYABLE_SERVER_ERRORS:
+                server_error_code = status_code
+                error_message = body.get("errors", "Unknown error")
+            elif status_code == 207:
+                for error in body.get("errors", []):
+                    if not isinstance(error, dict):
+                        continue
+                    if error.get("code") == 429:
                         is_rate_limited = True
-                        rate_limit_message = error.get(
+                        error_message = error.get(
                             "message", "Rate limit exceeded in multi-status response"
                         )
                         break
+                    # Only retry an embedded server error when the page has no data,
+                    # so a partial 207 still returns the IOCs it does contain.
+                    if error.get("code") in RETRYABLE_SERVER_ERRORS and not body.get("objects"):
+                        server_error_code = error["code"]
+                        error_message = error.get("message", "Server error in multi-status response")
+                        break
 
-            # Handle rate limiting with Retry-After header or exponential backoff
-            if is_rate_limited:
-                if attempt < max_retries:
-                    # Check for Retry-After header (standard for HTTP 429)
-                    retry_after_header = response.get("headers", {}).get("Retry-After")
-                    if retry_after_header:
-                        # Retry-After can be seconds (int) or HTTP date (string)
-                        try:
-                            retry_after = int(retry_after_header)
-                        except (ValueError, TypeError):
-                            # If not an integer, fall back to exponential backoff
-                            retry_after = min(5 * (2 ** attempt) + random.uniform(0, 2), 60)
-                    else:
-                        # No Retry-After header, use exponential backoff with jitter
-                        retry_after = min(5 * (2 ** attempt) + random.uniform(0, 2), 60)
+            if is_rate_limited or server_error_code:
+                if is_rate_limited:
+                    label = f"Rate limited ({error_message})"
+                    retries_allowed = max_retries
+                else:
+                    label = f"Server error (HTTP {server_error_code}): {error_message}"
+                    retries_allowed = min(max_retries, MAX_SERVER_ERROR_RETRIES)
 
+                if attempt < retries_allowed:
+                    retry_after = _retry_after_seconds(response, attempt)
                     if deadline:
                         remaining = deadline - time.time()
                         if remaining <= 0 or retry_after >= remaining:
                             raise APIIntegrationError(
-                                f"Rate limited ({rate_limit_message}); "
-                                "not enough time left to retry before the function deadline"
+                                f"{label}; not enough time left to retry before the function deadline"
                             )
                     logger.warning(
-                        f"Rate limited ({rate_limit_message}), retrying in "
-                        f"{retry_after:.1f}s (attempt {attempt + 1}/{max_retries})"
+                        f"{label}, retrying in {retry_after:.1f}s "
+                        f"(retry {attempt + 1}/{retries_allowed})"
                     )
                     time.sleep(retry_after)
                     continue
 
-                raise APIIntegrationError(
-                    f"Rate limit exceeded after {max_retries} retries: {rate_limit_message}"
-                )
-
-            # Handle retryable server errors (500, 503) with exponential backoff
-            if response["status_code"] in (500, 503):
-                error_message = response.get("body", {}).get("errors", "Unknown error")
-                if attempt < max_retries:
-                    # Cap the backoff the same way _call_with_retry does (max_backoff=60)
-                    retry_after = min(5 * (2 ** attempt) + random.uniform(0, 2), 60)
-                    if deadline:
-                        remaining = deadline - time.time()
-                        if remaining <= 0 or retry_after >= remaining:
-                            raise APIIntegrationError(
-                                f"Server error (HTTP {response['status_code']}): {error_message}; "
-                                "not enough time left to retry before the function deadline"
-                            )
-                    logger.warning(
-                        f"Server error (HTTP {response['status_code']}): {error_message}, "
-                        f"retrying in {retry_after:.1f}s (attempt {attempt + 1}/{max_retries})"
+                if is_rate_limited:
+                    raise APIIntegrationError(
+                        f"Rate limit exceeded after {max_retries} retries: {error_message}"
                     )
-                    time.sleep(retry_after)
-                    continue
                 raise APIIntegrationError(
-                    f"Server error (HTTP {response['status_code']}) after {max_retries} "
+                    f"Server error (HTTP {server_error_code}) after {retries_allowed} "
                     f"retries: {error_message}"
                 )
 
