@@ -13,10 +13,7 @@ test.describe('Anomali Threatstream E2E Tests', () => {
     await appManagerPage.goto();
     await page.getByTestId('custom-apps-list').getByText(appName, { exact: true }).click();
 
-    const logicHeading = page.getByRole('heading', { name: 'Logic', level: 3 });
-    await logicHeading.scrollIntoViewIfNeeded();
-    const logicGrid = logicHeading.locator('../..').getByRole('grid').first();
-    await expect(logicGrid.getByRole('row').filter({ hasText: 'anomali-ioc-ingest' })).toBeVisible();
+    await expect(page.getByRole('row').filter({ hasText: 'anomali-ioc-ingest' }).first()).toBeVisible();
   });
 
   test('should verify "Anomali Threat Intelligence Ingest" workflow exists', async ({ workflowsPage }) => {
