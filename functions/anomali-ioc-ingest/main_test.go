@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,6 +18,7 @@ import (
 
 	fdk "github.com/CrowdStrike/foundry-fn-go"
 	"github.com/crowdstrike/gofalcon/falcon/client"
+	"github.com/crowdstrike/gofalcon/falcon/client/api_integrations"
 	"github.com/crowdstrike/gofalcon/falcon/client/custom_storage"
 	"github.com/crowdstrike/gofalcon/falcon/client/ngsiem"
 	"github.com/go-openapi/runtime"
@@ -3968,5 +3970,220 @@ func TestFetchIOCsMultiPageErrorLaterPageReturnsAccumulated(t *testing.T) {
 	}
 	if meta == nil {
 		t.Error("expected non-nil meta from successful page 1")
+	}
+}
+
+// mockAPIIntegrationsClient implements api_integrations.ClientService for testing fetchIOCsFromAnomali.
+type mockAPIIntegrationsClient struct {
+	api_integrations.ClientService
+	executeCommandProxyFunc func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error)
+	callCount               int
+}
+
+func (m *mockAPIIntegrationsClient) ExecuteCommandProxy(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+	m.callCount++
+	return m.executeCommandProxyFunc(params, opts...)
+}
+
+// fastAnomaliRetries shrinks the Anomali retry backoff for the duration of a test.
+func fastAnomaliRetries(t *testing.T) {
+	t.Helper()
+	orig := anomaliRetryBackoff
+	anomaliRetryBackoff = time.Millisecond
+	t.Cleanup(func() { anomaliRetryBackoff = orig })
+}
+
+func anomaliOKResponse() *api_integrations.ExecuteCommandProxyOK {
+	return &api_integrations.ExecuteCommandProxyOK{
+		Payload: map[string]interface{}{
+			"objects": []interface{}{
+				map[string]interface{}{"id": float64(1), "itype": "ip", "ip": "1.2.3.4"},
+			},
+			"meta": map[string]interface{}{"total_count": float64(1)},
+		},
+	}
+}
+
+func runFetchIOCs(t *testing.T, ctx context.Context, mock *mockAPIIntegrationsClient) ([]IOC, error) {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	falconClient := &client.CrowdStrikeAPISpecification{APIIntegrations: mock}
+	req := fdk.RequestOf[IngestRequest]{Body: IngestRequest{Type: "ip"}}
+	iocs, _, err := fetchIOCsFromAnomali(ctx, falconClient, req, nil, logger)
+	return iocs, err
+}
+
+func TestFetchIOCsFromAnomali_TransientErrorRetriesThenSucceeds(t *testing.T) {
+	fastAnomaliRetries(t)
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"typed 500 from gofalcon", api_integrations.NewExecuteCommandProxyInternalServerError()},
+		{"typed 429 from gofalcon", api_integrations.NewExecuteCommandProxyTooManyRequests()},
+		{"502 APIError", &runtime.APIError{Code: 502, OperationName: "ExecuteCommandProxy"}},
+		{"503 APIError", &runtime.APIError{Code: 503, OperationName: "ExecuteCommandProxy"}},
+		{"504 APIError", &runtime.APIError{Code: 504, OperationName: "ExecuteCommandProxy"}},
+		{"network error without a status", fmt.Errorf("dial tcp: connection reset by peer")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockAPIIntegrationsClient{}
+			mock.executeCommandProxyFunc = func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+				if mock.callCount == 1 {
+					return nil, tc.err
+				}
+				return anomaliOKResponse(), nil
+			}
+
+			iocs, err := runFetchIOCs(t, context.Background(), mock)
+			if err != nil {
+				t.Fatalf("expected success after retry, got error: %v", err)
+			}
+			if len(iocs) != 1 || iocs[0].IP != "1.2.3.4" {
+				t.Errorf("expected the IOC from the retried call, got %+v", iocs)
+			}
+			if mock.callCount != 2 {
+				t.Errorf("expected 2 calls (1 failure + 1 success), got %d", mock.callCount)
+			}
+		})
+	}
+}
+
+func TestFetchIOCsFromAnomali_ServerErrorStopsAfterTwoRetries(t *testing.T) {
+	fastAnomaliRetries(t)
+	mock := &mockAPIIntegrationsClient{}
+	mock.executeCommandProxyFunc = func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+		return nil, api_integrations.NewExecuteCommandProxyInternalServerError()
+	}
+
+	_, err := runFetchIOCs(t, context.Background(), mock)
+	if err == nil {
+		t.Fatal("expected an error after exhausting server-error retries, got nil")
+	}
+	if !strings.Contains(err.Error(), "API call failed after 2 retries") {
+		t.Errorf("expected the retries-exhausted error, got %v", err)
+	}
+	if mock.callCount != anomaliMaxServerErrorRetries+1 {
+		t.Errorf("expected %d calls, got %d", anomaliMaxServerErrorRetries+1, mock.callCount)
+	}
+}
+
+func TestFetchIOCsFromAnomali_RateLimitGetsFullRetryBudget(t *testing.T) {
+	fastAnomaliRetries(t)
+	mock := &mockAPIIntegrationsClient{}
+	mock.executeCommandProxyFunc = func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+		return nil, api_integrations.NewExecuteCommandProxyTooManyRequests()
+	}
+
+	_, err := runFetchIOCs(t, context.Background(), mock)
+	if err == nil || !strings.Contains(err.Error(), "rate limit exceeded after 5 retries") {
+		t.Fatalf("expected the rate-limit-exhausted error, got %v", err)
+	}
+	if mock.callCount != 6 {
+		t.Errorf("expected 6 calls (1 + 5 retries), got %d", mock.callCount)
+	}
+}
+
+func TestFetchIOCsFromAnomali_ClientErrorFailsWithoutRetry(t *testing.T) {
+	fastAnomaliRetries(t)
+	tests := []struct {
+		name string
+		err  error
+		code int
+	}{
+		{"400", api_integrations.NewExecuteCommandProxyBadRequest(), 400},
+		{"401", api_integrations.NewExecuteCommandProxyUnauthorized(), 401},
+		{"403", api_integrations.NewExecuteCommandProxyForbidden(), 403},
+		{"404", api_integrations.NewExecuteCommandProxyNotFound(), 404},
+		{"501 APIError", &runtime.APIError{Code: 501, OperationName: "ExecuteCommandProxy"}, 501},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockAPIIntegrationsClient{}
+			mock.executeCommandProxyFunc = func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+				return nil, tc.err
+			}
+
+			_, err := runFetchIOCs(t, context.Background(), mock)
+			want := fmt.Sprintf("Anomali API call failed with status %d", tc.code)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("expected %q, got %v", want, err)
+			}
+			if mock.callCount != 1 {
+				t.Errorf("expected exactly 1 call for a non-retryable status, got %d", mock.callCount)
+			}
+		})
+	}
+}
+
+func TestFetchIOCsFromAnomali_ContextCancelledDuringBackoff(t *testing.T) {
+	// Keep the real 5s backoff so a 50ms context expires while the retry waits.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	mock := &mockAPIIntegrationsClient{}
+	mock.executeCommandProxyFunc = func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+		return nil, api_integrations.NewExecuteCommandProxyInternalServerError()
+	}
+
+	start := time.Now()
+	_, err := runFetchIOCs(t, ctx, mock)
+	if err == nil || !strings.Contains(err.Error(), "context cancelled during retry backoff") {
+		t.Fatalf("expected cancellation during backoff, got %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected the error to wrap context.DeadlineExceeded, got %v", err)
+	}
+	if mock.callCount != 1 {
+		t.Errorf("expected exactly 1 attempt before the context expired, got %d", mock.callCount)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("expected the backoff to stop when the context expired, waited %v", elapsed)
+	}
+}
+
+func TestAnomaliBackoff_DoublesAndCapsAt60s(t *testing.T) {
+	tests := []struct {
+		attempt int
+		base    time.Duration
+	}{
+		{0, 5 * time.Second},
+		{1, 10 * time.Second},
+		{2, 20 * time.Second},
+		{3, 40 * time.Second},
+		{4, 60 * time.Second},
+		{6, 60 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("attempt %d", tc.attempt), func(t *testing.T) {
+			// Jitter adds up to 40% of the 5s base backoff, so at most 2s.
+			for i := 0; i < 20; i++ {
+				got := anomaliBackoff(tc.attempt)
+				if got < tc.base || got > tc.base+2*time.Second {
+					t.Fatalf("anomaliBackoff(%d) = %v, want between %v and %v", tc.attempt, got, tc.base, tc.base+2*time.Second)
+				}
+			}
+		})
+	}
+}
+
+func TestErrStatusCode(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"runtime.APIError", &runtime.APIError{Code: 503}, 503},
+		{"typed gofalcon 429", api_integrations.NewExecuteCommandProxyTooManyRequests(), 429},
+		{"typed gofalcon 401", api_integrations.NewExecuteCommandProxyUnauthorized(), 401},
+		{"plain error", fmt.Errorf("boom"), 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := errStatusCode(tc.err); got != tc.want {
+				t.Errorf("errStatusCode() = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

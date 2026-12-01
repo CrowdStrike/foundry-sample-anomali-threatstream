@@ -2091,6 +2091,202 @@ class AnomaliFunctionTestCase(unittest.TestCase):
             self.assertEqual(len(iocs), 1)
             self.assertEqual(mock_api_integrations.execute_command_proxy.call_count, 2)
 
+    @staticmethod
+    def _ok_response():
+        return {
+            "status_code": 200,
+            "body": {
+                "objects": [{"id": 1, "itype": "ip", "ip": "1.2.3.4"}],
+                "meta": {"total_count": 1, "next": None}
+            }
+        }
+
+    def test_fetch_iocs_server_error_retries_then_succeeds(self):
+        """A transient 5xx is retried after an exponential backoff, and the warning names the error."""
+        for status in (500, 502, 503, 504):
+            with self.subTest(status=status):
+                mock_api_integrations = MagicMock()
+                mock_logger = MagicMock()
+                mock_api_integrations.execute_command_proxy.side_effect = [
+                    {"status_code": status, "body": {"errors": "upstream hiccup"}},
+                    self._ok_response(),
+                ]
+
+                with patch('main.time.sleep') as mock_sleep:
+                    iocs, _ = main.fetch_iocs_from_anomali(mock_api_integrations, {}, mock_logger)
+
+                self.assertEqual([ioc["ip"] for ioc in iocs], ["1.2.3.4"])
+                self.assertEqual(mock_api_integrations.execute_command_proxy.call_count, 2)
+                # First backoff is 5s plus up to 2s of jitter; the generic error path sleeps 1s.
+                mock_sleep.assert_called_once()
+                self.assertGreaterEqual(mock_sleep.call_args[0][0], 5)
+                self.assertLessEqual(mock_sleep.call_args[0][0], 7)
+                warning = mock_logger.warning.call_args[0][0]
+                self.assertIn(f"Server error (HTTP {status}): upstream hiccup", warning)
+                self.assertIn("retry 1/2", warning)
+
+    def test_fetch_iocs_server_error_gives_up_after_two_retries(self):
+        """Server errors stop after MAX_SERVER_ERROR_RETRIES even when max_retries is higher,
+        and the raised error keeps the upstream message."""
+        mock_api_integrations = MagicMock()
+        mock_logger = MagicMock()
+        mock_api_integrations.execute_command_proxy.return_value = {
+            "status_code": 503, "body": {"errors": "Service Unavailable"}
+        }
+
+        with patch('main.time.sleep') as mock_sleep:
+            with self.assertRaises(main.APIIntegrationError) as ctx:
+                main.fetch_iocs_from_anomali(mock_api_integrations, {}, mock_logger, max_retries=5)
+
+        self.assertEqual(
+            str(ctx.exception), "Server error (HTTP 503) after 2 retries: Service Unavailable"
+        )
+        self.assertEqual(mock_api_integrations.execute_command_proxy.call_count, 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+
+    def test_fetch_iocs_server_error_respects_lower_max_retries(self):
+        """A caller's max_retries below the server-error cap still wins."""
+        mock_api_integrations = MagicMock()
+        mock_api_integrations.execute_command_proxy.return_value = {
+            "status_code": 500, "body": {"errors": "Internal Server Error"}
+        }
+
+        with patch('main.time.sleep'):
+            with self.assertRaises(main.APIIntegrationError) as ctx:
+                main.fetch_iocs_from_anomali(mock_api_integrations, {}, MagicMock(), max_retries=1)
+
+        self.assertIn("after 1 retries", str(ctx.exception))
+        self.assertEqual(mock_api_integrations.execute_command_proxy.call_count, 2)
+
+    def test_fetch_iocs_server_error_honors_retry_after_header(self):
+        """A 503 with an integer Retry-After header waits that long instead of the backoff."""
+        mock_api_integrations = MagicMock()
+        mock_api_integrations.execute_command_proxy.side_effect = [
+            {"status_code": 503, "headers": {"Retry-After": "3"}, "body": {"errors": "busy"}},
+            self._ok_response(),
+        ]
+
+        with patch('main.time.sleep') as mock_sleep:
+            iocs, _ = main.fetch_iocs_from_anomali(mock_api_integrations, {}, MagicMock())
+
+        self.assertEqual(len(iocs), 1)
+        mock_sleep.assert_called_once_with(3)
+
+    def test_fetch_iocs_does_not_retry_client_errors(self):
+        """A 4xx other than 429 fails on the first call with the upstream message."""
+        mock_api_integrations = MagicMock()
+        mock_api_integrations.execute_command_proxy.return_value = {
+            "status_code": 401, "body": {"errors": "Invalid API key"}
+        }
+
+        with patch('main.time.sleep') as mock_sleep:
+            with self.assertRaises(main.APIIntegrationError) as ctx:
+                main.fetch_iocs_from_anomali(mock_api_integrations, {}, MagicMock())
+
+        self.assertEqual(str(ctx.exception), "API call failed with status 401: Invalid API key")
+        self.assertEqual(mock_api_integrations.execute_command_proxy.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    def test_fetch_iocs_retries_server_error_embedded_in_207(self):
+        """A 207 that carries only an embedded 5xx and no data is retried, not treated as an empty page."""
+        mock_api_integrations = MagicMock()
+        mock_logger = MagicMock()
+        mock_api_integrations.execute_command_proxy.side_effect = [
+            {"status_code": 207, "body": {"errors": [{"code": 502, "message": "Bad Gateway"}]}},
+            self._ok_response(),
+        ]
+
+        with patch('main.time.sleep') as mock_sleep:
+            iocs, _ = main.fetch_iocs_from_anomali(mock_api_integrations, {}, mock_logger)
+
+        self.assertEqual(len(iocs), 1)
+        self.assertEqual(mock_api_integrations.execute_command_proxy.call_count, 2)
+        mock_sleep.assert_called_once()
+        self.assertIn("Server error (HTTP 502): Bad Gateway", mock_logger.warning.call_args[0][0])
+
+    def test_fetch_iocs_keeps_data_from_207_with_embedded_server_error(self):
+        """A 207 that has objects alongside an embedded 5xx returns those objects without retrying."""
+        mock_api_integrations = MagicMock()
+        mock_api_integrations.execute_command_proxy.return_value = {
+            "status_code": 207,
+            "body": {
+                "errors": [{"code": 500, "message": "one shard failed"}],
+                "objects": [{"id": 7, "itype": "domain", "value": "bad.example"}],
+                "meta": {"next": None},
+            }
+        }
+
+        with patch('main.time.sleep') as mock_sleep:
+            iocs, _ = main.fetch_iocs_from_anomali(mock_api_integrations, {}, MagicMock())
+
+        self.assertEqual([ioc["id"] for ioc in iocs], [7])
+        self.assertEqual(mock_api_integrations.execute_command_proxy.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    def test_fetch_iocs_server_error_stops_when_backoff_would_pass_deadline(self):
+        """When the next backoff wouldn't finish before the deadline, it fails now instead of sleeping."""
+        mock_api_integrations = MagicMock()
+        mock_api_integrations.execute_command_proxy.return_value = {
+            "status_code": 500, "body": {"errors": "Internal Server Error"}
+        }
+
+        with patch('main.time.sleep') as mock_sleep:
+            with self.assertRaises(main.APIIntegrationError) as ctx:
+                # The first backoff is at least 5s, so a deadline 2s away leaves no room to retry.
+                main.fetch_iocs_from_anomali(
+                    mock_api_integrations, {}, MagicMock(), deadline=main.time.time() + 2
+                )
+
+        self.assertEqual(
+            str(ctx.exception),
+            "Server error (HTTP 500): Internal Server Error; "
+            "not enough time left to retry before the function deadline"
+        )
+        self.assertEqual(mock_api_integrations.execute_command_proxy.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    def test_fetch_iocs_server_error_retries_when_deadline_leaves_room(self):
+        """A deadline far enough out still allows the retry."""
+        mock_api_integrations = MagicMock()
+        mock_api_integrations.execute_command_proxy.side_effect = [
+            {"status_code": 500, "body": {"errors": "Internal Server Error"}},
+            self._ok_response(),
+        ]
+
+        with patch('main.time.sleep') as mock_sleep:
+            iocs, _ = main.fetch_iocs_from_anomali(
+                mock_api_integrations, {}, MagicMock(), deadline=main.time.time() + 600
+            )
+
+        self.assertEqual(len(iocs), 1)
+        mock_sleep.assert_called_once()
+
+    def test_fetch_iocs_rate_limit_stops_when_backoff_would_pass_deadline(self):
+        """The 429 branch applies the same deadline check as server errors."""
+        mock_api_integrations = MagicMock()
+        mock_api_integrations.execute_command_proxy.return_value = {
+            "status_code": 429, "headers": {"Retry-After": "30"}, "body": {"errors": "slow down"}
+        }
+
+        with patch('main.time.sleep') as mock_sleep:
+            with self.assertRaises(main.APIIntegrationError) as ctx:
+                main.fetch_iocs_from_anomali(
+                    mock_api_integrations, {}, MagicMock(), deadline=main.time.time() + 10
+                )
+
+        self.assertIn("Rate limited (slow down); not enough time left", str(ctx.exception))
+        mock_sleep.assert_not_called()
+
+    def test_is_retryable_response_status_codes(self):
+        """_call_with_retry treats 429 and transient 5xx codes as retryable, and nothing else."""
+        cases = {200: False, 207: False, 400: False, 401: False, 404: False,
+                 429: True, 500: True, 502: True, 503: True, 504: True, 501: False}
+        is_retryable = main._is_retryable_response  # pylint: disable=protected-access
+        for status, expected in cases.items():
+            with self.subTest(status=status):
+                self.assertIs(is_retryable({"status_code": status}), expected)
+        self.assertFalse(is_retryable("not a dict"))
+
     def test_fetch_iocs_non_api_error_retry(self):
         """Test fetch_iocs_from_anomali with non-API error that gets retried."""
         mock_api_integrations = MagicMock()
