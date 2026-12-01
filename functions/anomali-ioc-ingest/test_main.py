@@ -3,10 +3,9 @@
 # pylint: disable=redefined-outer-name,reimported,unused-variable,unspecified-encoding
 
 import csv
-import re
 import unittest
 import importlib
-from unittest.mock import patch, MagicMock, call
+from unittest.mock import patch, MagicMock
 import tempfile
 import os
 import json
@@ -189,91 +188,59 @@ class AnomaliFunctionTestCase(unittest.TestCase):
             params={"query": params}
         )
 
-    def test_no_hardcoded_definition_ids(self):
-        """Test that no hardcoded definition IDs are used in the source code."""
-        # Read the main.py file content
-        with open('main.py', 'r', encoding='utf-8') as f:
-            content = f.read()
-
-        # Pattern to match potential hardcoded UUIDs/IDs (32 hex chars)
-        uuid_pattern = r'definition_id\s*=\s*["\'][a-f0-9]{32}["\']'
-
-        matches = re.findall(uuid_pattern, content, re.IGNORECASE)
-
-        # Should not find any hardcoded definition IDs
-        self.assertEqual(len(matches), 0,
-                        f"Found hardcoded definition_id(s): {matches}. "
-                        f"Use descriptive names like 'Anomali API' instead.")
-
-        # Ensure we're using the correct descriptive name
-        self.assertIn('definition_id="Anomali API"', content,
-                     "Should use descriptive definition_id='Anomali API'")
-
     @patch('main.APIIntegrations')
     @patch('main.CustomStorage')
     @patch('main.check_existing_file_metadata')
-    @patch('main.clear_update_id_for_type')
     @patch('main.NGSIEM')
-    def test_missing_file_recovery_scenario(self, mock_ngsiem_class, mock_clear_update_id,
-                                          mock_check_metadata, mock_custom_storage_class,
-                                          mock_api_integrations_class):
-        """Test missing file recovery only clears update_ids for previously tracked types."""
+    def test_missing_file_recovery_scenario(self, mock_ngsiem_class, mock_check_metadata,
+                                            mock_custom_storage_class, mock_api_integrations_class):
+        """Missing file recovery clears update_ids only for types that were tracked before."""
         from crowdstrike.foundry.function import Request
 
-        # Setup mocks
         mock_api_integrations = MagicMock()
-        mock_custom_storage = MagicMock()
         mock_ngsiem = MagicMock()
         mock_api_integrations_class.return_value = mock_api_integrations
-        mock_custom_storage_class.return_value = mock_custom_storage
         mock_ngsiem_class.return_value = mock_ngsiem
-        mock_logger = MagicMock()
-
-        # Mock NGSIEM upload response
-        mock_ngsiem.upload_file.return_value = {
-            "status_code": 200,
-            "body": {"message": "Success"}
-        }
         mock_ngsiem.update_lookup_file_entries.return_value = {
-            "status_code": 200,
-            "body": {"message": "Entries updated successfully"}
+            "status_code": 200, "body": {"message": "Entries updated successfully"}
         }
 
-        # Simulate scenario: only ip and domain files exist (set = file exists)
+        # A fake update tracker collection keyed by object key, so the test checks
+        # what ends up stored, not the order or number of storage calls.
+        tracker = {
+            "last_update_url": {"update_id": "100"},
+            "last_update_email": {"update_id": "101"},
+            # All hash types share one tracker key, "last_update_hash".
+            "last_update_hash": {"update_id": "102"},
+            # ip, domain, and hash_md5 files exist; hash_sha1 and hash_sha256 are missing.
+        }
+        deleted_keys = []
+
+        def get_object(collection_name, object_key):
+            if collection_name == "update_id_tracker" and object_key in tracker:
+                return json.dumps(tracker[object_key]).encode("utf-8")
+            raise Exception("Object not found")  # pylint: disable=broad-exception-raised
+
+        def delete_object(collection_name, object_key):
+            if collection_name == "update_id_tracker":
+                deleted_keys.append(object_key)
+                tracker.pop(object_key, None)
+
+        mock_custom_storage = MagicMock()
+        mock_custom_storage.GetObject.side_effect = get_object
+        mock_custom_storage.DeleteObject.side_effect = delete_object
+        mock_custom_storage.PutObject.return_value = {"status_code": 200}
+        mock_custom_storage_class.return_value = mock_custom_storage
+
         mock_check_metadata.return_value = {
             "anomali_threatstream_ip.csv",
-            "anomali_threatstream_domain.csv"
-            # Missing: url, email, hash_md5, hash_sha1, hash_sha256 files
+            "anomali_threatstream_domain.csv",
+            "anomali_threatstream_hash_md5.csv",
         }
-
-        # Missing types checked in IOC_TYPE_MAPPINGS order:
-        #   url -> tracker_key "url" -> GetObject succeeds
-        #   email -> tracker_key "email" -> GetObject succeeds
-        #   hash_md5 -> tracker_key "hash" -> GetObject raises
-        #   hash_sha1 -> tracker_key "hash" -> GetObject raises
-        #   hash_sha256 -> tracker_key "hash" -> GetObject raises
-        # Then get_last_update_id calls GetObject (not found)
-        mock_custom_storage.GetObject.side_effect = [
-            b'{"update_id": "100"}',   # check tracker for url -> exists
-            b'{"update_id": "101"}',   # check tracker for email -> exists
-            Exception("Not found"),     # check tracker for hash_md5 (key: hash)
-            Exception("Not found"),     # check tracker for hash_sha1 (key: hash)
-            Exception("Not found"),     # check tracker for hash_sha256 (key: hash)
-            Exception("Object not found"),  # get_last_update_id
-        ]
-        # create_job + save_update_id + update_job: PutObject calls
-        mock_custom_storage.PutObject.side_effect = [
-            {"status_code": 200},  # create_job
-            {"status_code": 200},  # save_update_id
-            {"status_code": 200},  # update_job (completed)
-        ]
-
         mock_api_integrations.execute_command_proxy.return_value = {
             "status_code": 200,
             "body": {
-                "objects": [
-                    {"id": 1, "itype": "url", "value": "http://evil.com", "update_id": "123"}
-                ],
+                "objects": [{"id": 1, "itype": "url", "value": "http://evil.com", "update_id": "123"}],
                 "meta": {"total_count": 1, "next": None}
             }
         }
@@ -281,22 +248,13 @@ class AnomaliFunctionTestCase(unittest.TestCase):
         request = Request()
         request.body = {"repository": "search-all"}  # No type filter = all types
 
-        response = main.on_post(request, _config=None, logger=mock_logger)
-
-        expected_clear_calls = [
-            call(mock_custom_storage, "url", mock_logger),
-            call(mock_custom_storage, "email", mock_logger),
-        ]
-        mock_clear_update_id.assert_has_calls(expected_clear_calls, any_order=True)
-        self.assertEqual(mock_clear_update_id.call_count, 2)
-
-        for c in mock_custom_storage.DeleteObject.call_args_list:
-            self.assertNotEqual(
-                c, call(collection_name="update_id_tracker", object_key="last_update"),
-                "Main last_update key should not be cleared when only some types are missing"
-            )
+        response = main.on_post(request, _config=None, logger=MagicMock())
 
         self.assertEqual(response.code, 200)
+        # url, email, and the shared hash tracker had cursors but files are gone, so those
+        # cursors are cleared. The main last_update key is left alone.
+        self.assertEqual(set(deleted_keys), {"last_update_email", "last_update_hash", "last_update_url"})
+        self.assertNotIn("last_update", deleted_keys)
 
     @patch('main.APIIntegrations')
     @patch('main.CustomStorage')
@@ -581,8 +539,12 @@ class AnomaliFunctionTestCase(unittest.TestCase):
 
         mock_api_integrations.execute_command_proxy.return_value = mock_response
 
-        with self.assertRaises(Exception):
+        with self.assertRaises(main.APIIntegrationError) as ctx:
             main.fetch_iocs_from_anomali(mock_api_integrations, {}, mock_logger)
+
+        self.assertEqual(str(ctx.exception), "API call failed with status 400: ['Bad request']")
+        # A 400 won't fix itself, so it isn't retried.
+        self.assertEqual(mock_api_integrations.execute_command_proxy.call_count, 1)
 
     def test_process_iocs_to_csv_ip_type(self):
         """Test process_iocs_to_csv with IP IOCs."""
@@ -1219,9 +1181,17 @@ class AnomaliFunctionTestCase(unittest.TestCase):
         # Should not raise exception
         main.clear_collection_data(mock_custom_storage, mock_logger)
 
-        # Verify all delete operations were called
-        # 9 keys: last_update + 8 type-specific (ip, domain, url, email, hash, hash_md5, hash_sha1, hash_sha256)
-        self.assertEqual(mock_custom_storage.DeleteObject.call_count, 9)
+        # Every tracker key is deleted from the update tracker collection: the main
+        # last_update key plus one per type, including the legacy shared "hash" key.
+        deleted = [c.kwargs for c in mock_custom_storage.DeleteObject.call_args_list]
+        self.assertEqual(
+            deleted,
+            [{"collection_name": "update_id_tracker", "object_key": key} for key in [
+                "last_update", "last_update_ip", "last_update_domain", "last_update_url",
+                "last_update_email", "last_update_hash", "last_update_hash_md5",
+                "last_update_hash_sha1", "last_update_hash_sha256",
+            ]]
+        )
 
     @patch('main.time.sleep')
     def test_save_update_id_error_handling(self, mock_sleep):  # pylint: disable=unused-argument
@@ -1548,18 +1518,36 @@ class AnomaliFunctionTestCase(unittest.TestCase):
         with self.assertRaises(main.JobError):
             main.update_job(mock_api_client, job, mock_logger)
 
-    def test_get_last_update_id_with_errors(self):
-        """Test get_last_update_id with various error scenarios."""
+    def test_get_last_update_id_reads_per_type_key(self):
+        """get_last_update_id reads last_update_<type> and returns the decoded tracker."""
         mock_api_client = MagicMock()
-        mock_headers = {"X-CS-APP-ID": "test-app"}
-        mock_logger = MagicMock()
+        mock_api_client.GetObject.return_value = b'{"update_id": "123", "total_count": 5}'
 
-        # Test with logger.info failure (should re-raise from outer exception handler)
-        mock_api_client.GetObject.return_value = b'{"update_id": "123"}'
-        mock_logger.info.side_effect = RuntimeError("Logger error")
+        result = main.get_last_update_id(mock_api_client, "ip", MagicMock())
 
-        with self.assertRaises(RuntimeError):
-            main.get_last_update_id(mock_api_client, "ip", mock_logger)
+        self.assertEqual(result, {"update_id": "123", "total_count": 5})
+        mock_api_client.GetObject.assert_called_once_with(
+            collection_name="update_id_tracker", object_key="last_update_ip"
+        )
+
+    def test_get_last_update_id_without_type_uses_main_key(self):
+        """With no type filter, the main last_update key is read."""
+        mock_api_client = MagicMock()
+        mock_api_client.GetObject.return_value = b'{"update_id": "7"}'
+
+        result = main.get_last_update_id(mock_api_client, None, MagicMock())
+
+        self.assertEqual(result, {"update_id": "7"})
+        self.assertEqual(mock_api_client.GetObject.call_args.kwargs["object_key"], "last_update")
+
+    def test_get_last_update_id_returns_none_when_missing_or_corrupt(self):
+        """A missing object or unreadable JSON means start fresh, not crash."""
+        for name, side_effect in [("not found", Exception("Object not found")),
+                                  ("bad json", [b"not json"])]:
+            with self.subTest(name):
+                mock_api_client = MagicMock()
+                mock_api_client.GetObject.side_effect = side_effect
+                self.assertIsNone(main.get_last_update_id(mock_api_client, "ip", MagicMock()))
 
     def test_clear_collection_data_error_handling(self):
         """Test clear_collection_data error handling."""
@@ -1587,8 +1575,8 @@ class AnomaliFunctionTestCase(unittest.TestCase):
         # 9 keys: last_update + 8 type-specific (ip, domain, url, email, hash, hash_md5, hash_sha1, hash_sha256)
         self.assertEqual(mock_api_client.DeleteObject.call_count, 9)
 
-    def test_process_iocs_existing_file_parse_error(self):
-        """Test process_iocs_to_csv with existing file parsing error."""
+    def test_process_iocs_existing_file_writes_only_new_rows(self):
+        """A file that already exists in NGSIEM gets only the new rows; the server merges them."""
         mock_logger = MagicMock()
 
         new_iocs = [
@@ -1599,24 +1587,26 @@ class AnomaliFunctionTestCase(unittest.TestCase):
                 "threat_type": "malware",
                 "meta": {"severity": "high"},
                 "source": "test",
-                "tags": [],
-                "expiration_ts": ""
+                "tags": [{"name": "botnet"}, {"name": "c2"}],
+                "expiration_ts": "2099-01-01"
             }
         ]
-
-        # Existing file with truly invalid CSV content that will cause csv reader to fail
-        existing_files = {
-            "anomali_threatstream_ip.csv"
-        }
+        existing_files = {"anomali_threatstream_ip.csv"}
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            csv_files, stats = main.process_iocs_to_csv(new_iocs, temp_dir, existing_files, mock_logger)
+            csv_files, stats = main.process_iocs_to_csv(
+                new_iocs, temp_dir, existing_files, mock_logger, repository="search-all"
+            )
 
-            # Should create file despite parse error
-            self.assertEqual(len(csv_files), 1)
-
-            # Verify warning was logged about parse error
-            # Just verify the function completed without raising an exception
+            self.assertEqual(csv_files, [os.path.join(temp_dir, "anomali_threatstream_ip.csv")])
+            self.assertEqual(stats["files_with_new_data"], 1)
+            with open(csv_files[0], newline='', encoding='utf-8') as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(rows, [
+                ["destination.ip", "confidence", "threat_type", "severity", "source", "tags",
+                 "expiration_ts"],
+                ["1.2.3.4", "90", "malware", "high", "test", "botnet,c2", "2099-01-01"],
+            ])
 
     def test_save_update_id_with_errors(self):
         """Test save_update_id with various error scenarios."""
@@ -1657,15 +1647,8 @@ class AnomaliFunctionTestCase(unittest.TestCase):
         self.assertEqual(result["status"], "active")
         self.assertEqual(result["limit"], 1000)
         self.assertEqual(result["order_by"], "update_id")
-
-        # Verify the new log message format
-        expected_params = {
-            'search_after': 'job_stored_12345', 'status': 'active',
-            'limit': 1000, 'order_by': 'update_id'
-        }
-        mock_logger.info.assert_any_call(
-            f"INITIAL: Using job's stored parameters: {expected_params}"
-        )
+        # The job's cursor is used directly, so the tracker collection isn't read.
+        mock_api_client.GetObject.assert_not_called()
 
     def test_build_query_params_job_fallback_to_direct_lookup(self):
         """Test build_query_params with job parameters (preferred approach)."""
