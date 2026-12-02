@@ -4,17 +4,21 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	fdk "github.com/CrowdStrike/foundry-fn-go"
 	"github.com/crowdstrike/gofalcon/falcon/client"
+	"github.com/crowdstrike/gofalcon/falcon/client/api_integrations"
 	"github.com/crowdstrike/gofalcon/falcon/client/custom_storage"
 	"github.com/crowdstrike/gofalcon/falcon/client/ngsiem"
 	"github.com/go-openapi/runtime"
@@ -698,27 +702,8 @@ func TestMapToIOC(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := mapToIOC(tt.input)
-
-			if result.IType != tt.expected.IType {
-				t.Errorf("IType = %q, expected %q", result.IType, tt.expected.IType)
-			}
-			if result.IP != tt.expected.IP {
-				t.Errorf("IP = %q, expected %q", result.IP, tt.expected.IP)
-			}
-			if result.Value != tt.expected.Value {
-				t.Errorf("Value = %q, expected %q", result.Value, tt.expected.Value)
-			}
-			if result.ThreatType != tt.expected.ThreatType {
-				t.Errorf("ThreatType = %q, expected %q", result.ThreatType, tt.expected.ThreatType)
-			}
-			if result.Source != tt.expected.Source {
-				t.Errorf("Source = %q, expected %q", result.Source, tt.expected.Source)
-			}
-			if result.ExpirationTs != tt.expected.ExpirationTs {
-				t.Errorf("ExpirationTs = %q, expected %q", result.ExpirationTs, tt.expected.ExpirationTs)
-			}
-			if len(result.Tags) != len(tt.expected.Tags) {
-				t.Errorf("Tags length = %d, expected %d", len(result.Tags), len(tt.expected.Tags))
+			if !reflect.DeepEqual(result, tt.expected) {
+				t.Errorf("mapToIOC() =\n  %+v\nwant\n  %+v", result, tt.expected)
 			}
 		})
 	}
@@ -1321,109 +1306,175 @@ func TestNoHardcodedDefinitionIDs(t *testing.T) {
 	}
 }
 
-// TestIngestRequestValidation tests IngestRequest field types
-func TestIngestRequestValidation(t *testing.T) {
-	// Test that IngestRequest struct has correct field types for confidence filters
-	req := IngestRequest{
-		Repository:     "search-all",
-		Status:         "active",
-		Type:           "ip",
-		TrustedCircles: "",
-		FeedID:         "",
-		ModifiedTsGt:   "",
-		ModifiedTsLt:   "",
-		UpdateIDGt:     "0",
-		Limit:          1000,
-		Next:           "",
+// The function's request and response, and the two collections it writes, have JSON
+// schemas the platform enforces. These tests pin the JSON field names to those schemas,
+// so a renamed struct tag fails here instead of in production.
+
+func TestIngestRequestUnmarshalsSchemaFields(t *testing.T) {
+	body := `{"repository":"search-all","status":"active","type":"ip","trustedcircles":"1,2",
+		"feed_id":"9","modified_ts_gt":"2024-01-01","update_id_gt":"5","confidence_gte":70,
+		"limit":500,"next":"cursor","max_batch_size_mb":10,"max_fetch_time_seconds":120}`
+
+	var req IngestRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatalf("unmarshal: %v", err)
 	}
 
-	// Test confidence pointer fields
-	confidence := 70
-	req.ConfidenceGte = &confidence
-
-	if req.ConfidenceGte == nil {
-		t.Error("ConfidenceGte should not be nil after assignment")
+	if req.Repository != "search-all" || req.Status != "active" || req.Type != "ip" {
+		t.Errorf("basic fields = %q/%q/%q", req.Repository, req.Status, req.Type)
 	}
-	if *req.ConfidenceGte != 70 {
-		t.Errorf("ConfidenceGte = %d, expected 70", *req.ConfidenceGte)
+	if req.TrustedCircles != "1,2" || req.FeedID != "9" || req.ModifiedTsGt != "2024-01-01" || req.UpdateIDGt != "5" {
+		t.Errorf("filter fields not read: %+v", req)
 	}
-
-	// Verify other confidence fields are nil by default
-	if req.ConfidenceGt != nil {
-		t.Error("ConfidenceGt should be nil by default")
+	if req.ConfidenceGte == nil || *req.ConfidenceGte != 70 {
+		t.Errorf("ConfidenceGte = %v, want 70", req.ConfidenceGte)
 	}
-	if req.ConfidenceLt != nil {
-		t.Error("ConfidenceLt should be nil by default")
+	// Unset confidence filters must stay nil so they aren't sent to Anomali as 0.
+	if req.ConfidenceGt != nil || req.ConfidenceLt != nil || req.ConfidenceLte != nil {
+		t.Errorf("unset confidence filters should be nil: gt=%v lt=%v lte=%v", req.ConfidenceGt, req.ConfidenceLt, req.ConfidenceLte)
 	}
-	if req.ConfidenceLte != nil {
-		t.Error("ConfidenceLte should be nil by default")
+	if req.Limit != 500 || req.Next != "cursor" || req.MaxBatchSizeMB != 10 || req.MaxFetchTimeSeconds != 120 {
+		t.Errorf("paging fields = limit %d next %q batch %d time %d", req.Limit, req.Next, req.MaxBatchSizeMB, req.MaxFetchTimeSeconds)
 	}
 }
 
-// TestIngestJobStructure tests IngestJob struct fields
-func TestIngestJobStructure(t *testing.T) {
+func TestIngestRequestFieldsMatchRequestSchema(t *testing.T) {
+	schemaKeys := schemaProperties(t, "request_schema.json")
+	for _, tag := range jsonTags(IngestRequest{}) {
+		if !schemaKeys[tag] {
+			t.Errorf("IngestRequest field %q is not in request_schema.json, so a workflow can't send it", tag)
+		}
+	}
+}
+
+func TestIngestResponseMarshalsRequiredSchemaFields(t *testing.T) {
+	resp := IngestResponse{
+		Message:       "Processed 1 IOCs into 1 lookup files",
+		TotalIOCs:     1,
+		FilesCreated:  1,
+		UploadResults: []map[string]interface{}{{"file": "a.csv", "status": "success"}},
+		JobID:         "job-1",
+	}
+	got := marshalToMap(t, resp)
+
+	for _, key := range schemaRequired(t, "response_schema.json") {
+		if _, ok := got[key]; !ok {
+			t.Errorf("response is missing required field %q: %v", key, got)
+		}
+	}
+	// Optional fields are omitted when empty rather than sent as null or "".
+	for _, key := range []string{"meta", "next", "process_stats", "partial", "fetch_error"} {
+		if _, ok := got[key]; ok {
+			t.Errorf("empty optional field %q should be omitted, got %v", key, got[key])
+		}
+	}
+}
+
+func TestIngestJobMarshalsToCollectionSchema(t *testing.T) {
 	job := IngestJob{
-		ID:               "test-job-123",
+		ID:               "job-1",
 		CreatedTimestamp: "2024-01-01T10:00:00Z",
-		State:            JobRunning,
+		State:            JobFailed,
+		Error:            "boom",
 		IOCType:          "ip",
-		Parameters: map[string]interface{}{
-			"status":       "active",
-			"search_after": "0",
-		},
+		Parameters:       map[string]interface{}{"search_after": "5"},
 	}
+	assertMatchesCollectionSchema(t, marshalToMap(t, job), "../../collections/ingest_jobs.json")
 
-	if job.ID != "test-job-123" {
-		t.Errorf("Job ID = %q, expected 'test-job-123'", job.ID)
-	}
-	if job.State != JobRunning {
-		t.Errorf("Job State = %q, expected %q", job.State, JobRunning)
-	}
-	if job.IOCType != "ip" {
-		t.Errorf("Job IOCType = %q, expected 'ip'", job.IOCType)
-	}
-
-	// Test error field
-	job.State = JobFailed
-	job.Error = "Test error message"
-	if job.Error != "Test error message" {
-		t.Errorf("Job Error = %q, expected 'Test error message'", job.Error)
+	// A job without an error doesn't write an empty error field.
+	job.Error = ""
+	if _, ok := marshalToMap(t, job)["error"]; ok {
+		t.Error("empty error should be omitted from the stored job")
 	}
 }
 
-// TestLastUpdateTrackerStructure tests LastUpdateTracker struct
-func TestLastUpdateTrackerStructure(t *testing.T) {
+func TestLastUpdateTrackerMarshalsToCollectionSchema(t *testing.T) {
 	tracker := LastUpdateTracker{
 		CreatedTimestamp: "2024-01-01T10:00:00Z",
 		TotalCount:       1000,
 		NextURL:          "https://api.example.com/next",
 		UpdateID:         "12345",
 	}
-
-	if tracker.UpdateID != "12345" {
-		t.Errorf("UpdateID = %q, expected '12345'", tracker.UpdateID)
-	}
-	if tracker.TotalCount != 1000 {
-		t.Errorf("TotalCount = %d, expected 1000", tracker.TotalCount)
-	}
-	if tracker.NextURL != "https://api.example.com/next" {
-		t.Errorf("NextURL = %q, expected 'https://api.example.com/next'", tracker.NextURL)
+	got := marshalToMap(t, tracker)
+	assertMatchesCollectionSchema(t, got, "../../collections/update_id_tracker.json")
+	if got["update_id"] != "12345" {
+		t.Errorf("update_id = %v, want \"12345\"", got["update_id"])
 	}
 }
 
-// TestProcessStatsStructure tests ProcessStats struct
-func TestProcessStatsStructure(t *testing.T) {
-	stats := ProcessStats{
-		TotalNewIOCs:     100,
-		FilesWithNewData: 5,
+func marshalToMap(t *testing.T, v interface{}) map[string]interface{} {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
 	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	return m
+}
 
-	if stats.TotalNewIOCs != 100 {
-		t.Errorf("TotalNewIOCs = %d, expected 100", stats.TotalNewIOCs)
+func loadSchema(t *testing.T, path string) map[string]interface{} {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
 	}
-	if stats.FilesWithNewData != 5 {
-		t.Errorf("FilesWithNewData = %d, expected 5", stats.FilesWithNewData)
+	var schema map[string]interface{}
+	if err := json.Unmarshal(b, &schema); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
 	}
+	return schema
+}
+
+func schemaProperties(t *testing.T, path string) map[string]bool {
+	t.Helper()
+	props, _ := loadSchema(t, path)["properties"].(map[string]interface{})
+	keys := make(map[string]bool, len(props))
+	for k := range props {
+		keys[k] = true
+	}
+	return keys
+}
+
+func schemaRequired(t *testing.T, path string) []string {
+	t.Helper()
+	var required []string
+	for _, r := range loadSchema(t, path)["required"].([]interface{}) {
+		required = append(required, r.(string))
+	}
+	return required
+}
+
+// assertMatchesCollectionSchema checks that every stored field is declared in the
+// collection schema and every required field is present.
+func assertMatchesCollectionSchema(t *testing.T, got map[string]interface{}, path string) {
+	t.Helper()
+	props := schemaProperties(t, path)
+	for key := range got {
+		if !props[key] {
+			t.Errorf("%s: field %q is not in the collection schema", path, key)
+		}
+	}
+	for _, key := range schemaRequired(t, path) {
+		if _, ok := got[key]; !ok {
+			t.Errorf("%s: required field %q is missing", path, key)
+		}
+	}
+}
+
+// jsonTags returns the JSON names of a struct's exported fields.
+func jsonTags(v interface{}) []string {
+	var tags []string
+	typ := reflect.TypeOf(v)
+	for i := 0; i < typ.NumField(); i++ {
+		tag := strings.Split(typ.Field(i).Tag.Get("json"), ",")[0]
+		if tag != "" && tag != "-" {
+			tags = append(tags, tag)
+		}
+	}
+	return tags
 }
 
 // TestConstants tests that constants are defined correctly
@@ -1450,42 +1501,6 @@ func TestConstants(t *testing.T) {
 	}
 	if JobFailed != "failed" {
 		t.Errorf("JobFailed = %q, expected 'failed'", JobFailed)
-	}
-}
-
-// TestIngestResponseStructure tests IngestResponse struct
-func TestIngestResponseStructure(t *testing.T) {
-	response := IngestResponse{
-		Message:      "Processed 100 IOCs into 5 lookup files",
-		TotalIOCs:    100,
-		FilesCreated: 5,
-		UploadResults: []map[string]interface{}{
-			{"file": "test.csv", "status": "success"},
-		},
-		JobID: "job-123",
-		Meta: map[string]interface{}{
-			"total_count": 100,
-		},
-		Next: "next-token",
-		ProcessStats: map[string]interface{}{
-			"total_new_iocs": 100,
-		},
-	}
-
-	if response.TotalIOCs != 100 {
-		t.Errorf("TotalIOCs = %d, expected 100", response.TotalIOCs)
-	}
-	if response.FilesCreated != 5 {
-		t.Errorf("FilesCreated = %d, expected 5", response.FilesCreated)
-	}
-	if response.JobID != "job-123" {
-		t.Errorf("JobID = %q, expected 'job-123'", response.JobID)
-	}
-	if response.Next != "next-token" {
-		t.Errorf("Next = %q, expected 'next-token'", response.Next)
-	}
-	if len(response.UploadResults) != 1 {
-		t.Errorf("UploadResults length = %d, expected 1", len(response.UploadResults))
 	}
 }
 
@@ -2335,25 +2350,40 @@ func TestExtractNextTokenSearchAfterPriority(t *testing.T) {
 	}
 }
 
-// TestProcessIOCsToCSV_FileSizeWarning tests file size warning threshold
-func TestProcessIOCsToCSV_FileSizeWarning(t *testing.T) {
-	logger := slog.Default()
+func TestProcessIOCsToCSV_SingleIPWritesHeaderAndRow(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tempDir := t.TempDir()
 
-	// Create a small IOC that won't trigger warnings but tests the logic path
-	iocs := []IOC{
-		{IType: "ip", IP: "1.2.3.4", Confidence: 90},
-	}
+	iocs := []IOC{{IType: "ip", IP: "1.2.3.4", Confidence: float64(90), ThreatType: "malware", Source: "test",
+		Meta: IOCMeta{Severity: "high"}, Tags: []map[string]string{{"name": "c2"}}, ExpirationTs: "2099-01-01"}}
 
-	existingFiles := make(map[string]bool)
-
-	csvFiles, _, err := processIOCsToCSV(iocs, tempDir, existingFiles, logger)
+	csvFiles, stats, err := processIOCsToCSV(iocs, tempDir, map[string]bool{}, logger)
 	if err != nil {
 		t.Fatalf("processIOCsToCSV failed: %v", err)
 	}
+	wantPath := filepath.Join(tempDir, "anomali_threatstream_ip.csv")
+	if len(csvFiles) != 1 || csvFiles[0] != wantPath {
+		t.Fatalf("csvFiles = %v, want [%s]", csvFiles, wantPath)
+	}
+	if stats.FilesWithNewData != 1 || stats.TotalNewIOCs != 1 {
+		t.Errorf("stats = %+v, want 1 file and 1 IOC", stats)
+	}
 
-	if len(csvFiles) != 1 {
-		t.Errorf("Expected 1 CSV file, got %d", len(csvFiles))
+	f, err := os.Open(wantPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rows, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{
+		iocTypeMappings["ip"].Columns,
+		{"1.2.3.4", "90", "malware", "high", "test", "c2", "2099-01-01"},
+	}
+	if !reflect.DeepEqual(rows, want) {
+		t.Errorf("CSV rows =\n  %v\nwant\n  %v", rows, want)
 	}
 }
 
@@ -2407,67 +2437,49 @@ func TestNormalizeIOCType_AllVariants(t *testing.T) {
 	}
 }
 
-// TestIOCStructFieldAccess tests IOC struct field access patterns
-func TestIOCStructFieldAccess(t *testing.T) {
-	ioc := IOC{
-		IType:        "ip",
-		IP:           "1.2.3.4",
-		Value:        "test-value",
-		Confidence:   90,
-		ThreatType:   "malware",
-		Source:       "test-source",
-		Tags:         []map[string]string{{"name": "tag1"}},
-		ExpirationTs: "2024-12-31",
-		UpdateID:     "12345",
-	}
-
-	if ioc.IType != "ip" {
-		t.Errorf("IType = %q, expected 'ip'", ioc.IType)
-	}
-	if ioc.IP != "1.2.3.4" {
-		t.Errorf("IP = %q, expected '1.2.3.4'", ioc.IP)
-	}
-	if ioc.Value != "test-value" {
-		t.Errorf("Value = %q, expected 'test-value'", ioc.Value)
-	}
-	if ioc.ThreatType != "malware" {
-		t.Errorf("ThreatType = %q, expected 'malware'", ioc.ThreatType)
-	}
-	if ioc.Source != "test-source" {
-		t.Errorf("Source = %q, expected 'test-source'", ioc.Source)
-	}
-	if len(ioc.Tags) != 1 {
-		t.Errorf("Tags length = %d, expected 1", len(ioc.Tags))
-	}
-}
-
-// TestMapToIOC_Confidence tests confidence field handling in mapToIOC
+// TestMapToIOC_Confidence checks that confidence passes through as Anomali sent it,
+// since toString formats it later for the CSV.
 func TestMapToIOC_Confidence(t *testing.T) {
 	tests := []struct {
 		name       string
 		confidence interface{}
+		wantCSV    string
 	}{
-		{"int confidence", 90},
-		{"float confidence", float64(85.5)},
-		{"string confidence", "75"},
-		{"nil confidence", nil},
+		{"int confidence", 90, "90"},
+		{"float confidence", float64(85.5), "85.5"},
+		{"whole float from JSON", float64(75), "75"},
+		{"string confidence", "75", "75"},
+		{"nil confidence", nil, ""},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			input := map[string]interface{}{
-				"itype":      "ip",
-				"ip":         "1.2.3.4",
-				"confidence": tt.confidence,
+			ioc := mapToIOC(map[string]interface{}{"itype": "ip", "ip": "1.2.3.4", "confidence": tt.confidence})
+			if !reflect.DeepEqual(ioc.Confidence, tt.confidence) {
+				t.Errorf("Confidence = %#v, want %#v", ioc.Confidence, tt.confidence)
 			}
-
-			ioc := mapToIOC(input)
-
-			if ioc.IType != "ip" {
-				t.Errorf("IType = %q, expected 'ip'", ioc.IType)
+			if got := toString(ioc.Confidence); got != tt.wantCSV {
+				t.Errorf("CSV confidence = %q, want %q", got, tt.wantCSV)
 			}
-			// Just verify it doesn't panic
 		})
+	}
+
+	// A missing confidence key leaves the field nil rather than setting a zero value.
+	if ioc := mapToIOC(map[string]interface{}{"itype": "ip"}); ioc.Confidence != nil {
+		t.Errorf("missing confidence should stay nil, got %#v", ioc.Confidence)
+	}
+}
+
+func TestMapToIOC_TagsKeepOnlyStringValues(t *testing.T) {
+	ioc := mapToIOC(map[string]interface{}{
+		"tags": []interface{}{
+			map[string]interface{}{"name": "botnet", "id": float64(3)},
+			"not a tag map",
+		},
+	})
+	want := []map[string]string{{"name": "botnet"}}
+	if !reflect.DeepEqual(ioc.Tags, want) {
+		t.Errorf("Tags = %#v, want %#v", ioc.Tags, want)
 	}
 }
 
@@ -2540,29 +2552,6 @@ func TestBuildQueryParamsNoModifiedTs(t *testing.T) {
 	}
 	if _, ok := params["modified_ts__lt"]; ok {
 		t.Error("modified_ts__lt should not be present when not set")
-	}
-}
-
-// TestFormatUpdateID tests update_id formatting from various types
-func TestFormatUpdateID(t *testing.T) {
-	tests := []struct {
-		name     string
-		updateID interface{}
-		expected string
-	}{
-		{"string", "12345", "12345"},
-		{"int", 67890, "67890"},
-		{"float64", float64(99999), "99999"},
-		{"nil", nil, ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := toString(tt.updateID)
-			if result != tt.expected {
-				t.Errorf("toString(%v) = %q, expected %q", tt.updateID, result, tt.expected)
-			}
-		})
 	}
 }
 
@@ -2688,17 +2677,15 @@ func TestParse207ResponseNilBody(t *testing.T) {
 
 // TestCommaSeparatedTypesError tests that comma-separated types are rejected
 func TestCommaSeparatedTypesError(t *testing.T) {
-	// The handleIngest function should reject comma-separated types
-	req := IngestRequest{Type: "ip,domain"}
-	if !strings.Contains(req.Type, ",") {
-		t.Error("Expected type to contain comma")
+	// Validation runs before any API call, so no Falcon client is needed.
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	resp := handleIngest(context.Background(), fdk.RequestOf[IngestRequest]{Body: IngestRequest{Type: "ip,domain"}}, logger)
+
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("Code = %d, want 400", resp.Code)
 	}
-	// The actual validation is in handleIngest which requires full FDK context
-	// but we can verify the logic condition
-	if req.Type != "" && strings.Contains(req.Type, ",") {
-		// This is the condition that triggers the 400 error
-	} else {
-		t.Error("Should detect comma-separated types")
+	if len(resp.Errors) != 1 || !strings.Contains(resp.Errors[0].Message, "Comma-delimited types not supported") {
+		t.Errorf("Errors = %+v, want the comma-delimited types message", resp.Errors)
 	}
 }
 
@@ -3120,88 +3107,73 @@ func TestExtractNextTokenVariations(t *testing.T) {
 	}
 }
 
-// TestCheckAndClearMissingTypesWithAllPresent tests that no clearing happens when all files exist
+// recordingCustomStorage records DeleteObject calls on the real Falcon client's
+// CustomStorage service, so checkAndClearMissingTypes can be tested as written.
+type recordingCustomStorage struct {
+	custom_storage.ClientService
+	deleted []string
+}
+
+func (m *recordingCustomStorage) DeleteObject(params *custom_storage.DeleteObjectParams, opts ...custom_storage.ClientOption) (*custom_storage.DeleteObjectOK, error) {
+	if params.CollectionName != CollectionUpdateTracker {
+		return nil, fmt.Errorf("unexpected collection %q", params.CollectionName)
+	}
+	m.deleted = append(m.deleted, params.ObjectKey)
+	return &custom_storage.DeleteObjectOK{}, nil
+}
+
+func allLookupFiles() map[string]bool {
+	files := map[string]bool{}
+	for iocType := range iocTypeMappings {
+		files[fmt.Sprintf("anomali_threatstream_%s.csv", iocType)] = true
+	}
+	return files
+}
+
+// TestCheckAndClearMissingTypesWithAllPresent tests that nothing is cleared when all files exist
 func TestCheckAndClearMissingTypesWithAllPresent(t *testing.T) {
-	// Create a mock storage that tracks calls
-	mockStorage := &mockCustomStorage{
-		deleteResponses: map[string]error{},
+	storage := &recordingCustomStorage{}
+	falconClient := &client.CrowdStrikeAPISpecification{CustomStorage: storage}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if checkAndClearMissingTypes(context.Background(), falconClient, allLookupFiles(), logger) {
+		t.Error("Expected shouldStartFresh=false when all files are present")
 	}
-
-	logger := slog.Default()
-
-	// All files present
-	existingFiles := map[string]bool{
-		"anomali_threatstream_ip.csv":          true,
-		"anomali_threatstream_domain.csv":      true,
-		"anomali_threatstream_url.csv":         true,
-		"anomali_threatstream_email.csv":       true,
-		"anomali_threatstream_hash_md5.csv":    true,
-		"anomali_threatstream_hash_sha1.csv":   true,
-		"anomali_threatstream_hash_sha256.csv": true,
-	}
-
-	// When all files are present, nothing should be cleared
-	result := checkAndClearMissingTypesWithClient(context.Background(), mockStorage, existingFiles, logger)
-	if result {
-		t.Error("Expected shouldStartFresh=false when all files present")
+	if len(storage.deleted) != 0 {
+		t.Errorf("Expected no update_ids cleared, got %v", storage.deleted)
 	}
 }
 
-// TestCheckAndClearMissingTypesWithMissing tests that missing types get their update_ids cleared
+// TestCheckAndClearMissingTypesWithMissing tests that each missing type's update_id is cleared
 func TestCheckAndClearMissingTypesWithMissing(t *testing.T) {
-	mockStorage := &mockCustomStorage{
-		deleteResponses: map[string]error{},
+	storage := &recordingCustomStorage{}
+	falconClient := &client.CrowdStrikeAPISpecification{CustomStorage: storage}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// ip and hash_md5 files exist; domain, url, email, hash_sha1, and hash_sha256 are missing.
+	existing := map[string]bool{
+		"anomali_threatstream_ip.csv":       true,
+		"anomali_threatstream_hash_md5.csv": true,
 	}
-
-	logger := slog.Default()
-
-	// Only ip file present (others missing)
-	existingFiles := map[string]bool{
-		"anomali_threatstream_ip.csv": true,
-	}
-
-	result := checkAndClearMissingTypesWithClient(context.Background(), mockStorage, existingFiles, logger)
-	if result {
+	if checkAndClearMissingTypes(context.Background(), falconClient, existing, logger) {
 		t.Error("Expected shouldStartFresh=false")
 	}
 
-	// Should have attempted to delete update_ids for missing types
-	if mockStorage.deleteCount == 0 {
-		t.Error("Expected delete calls for missing types")
+	got := map[string]int{}
+	for _, key := range storage.deleted {
+		got[key]++
 	}
-}
-
-// checkAndClearMissingTypesWithClient - testable version using CustomStorageClient interface
-func checkAndClearMissingTypesWithClient(ctx context.Context, storage CustomStorageClient, existingFiles map[string]bool, logger *slog.Logger) bool {
-	expectedFiles := make([]string, 0)
-	for iocTypeKey := range iocTypeMappings {
-		expectedFiles = append(expectedFiles, fmt.Sprintf("anomali_threatstream_%s.csv", iocTypeKey))
+	// Hash types share one tracker key, so the two missing hash files both clear last_update_hash.
+	want := map[string]int{
+		"last_update_domain": 1,
+		"last_update_url":    1,
+		"last_update_email":  1,
+		"last_update_hash":   2,
+		"last_update":        1, // the main key is cleared too, for a fresh start
 	}
-
-	var missingFiles []string
-	for _, f := range expectedFiles {
-		if !existingFiles[f] {
-			missingFiles = append(missingFiles, f)
-		}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("cleared keys = %v, want %v", got, want)
 	}
-
-	if len(missingFiles) > 0 {
-		logger.Info("Detected missing files - clearing update_ids for these types", "missing", missingFiles)
-
-		for _, missingFile := range missingFiles {
-			filenameBase := strings.TrimPrefix(missingFile, "anomali_threatstream_")
-			filenameBase = strings.TrimSuffix(filenameBase, ".csv")
-
-			collectionType := filenameBase
-			if strings.HasPrefix(filenameBase, "hash_") {
-				collectionType = "hash"
-			}
-
-			_ = clearUpdateIDForTypeWithClient(ctx, storage, collectionType, logger)
-		}
-	}
-
-	return false
 }
 
 // TestIOCTypeMappingsCompleteness verifies all expected IOC types have valid mappings
@@ -3998,5 +3970,220 @@ func TestFetchIOCsMultiPageErrorLaterPageReturnsAccumulated(t *testing.T) {
 	}
 	if meta == nil {
 		t.Error("expected non-nil meta from successful page 1")
+	}
+}
+
+// mockAPIIntegrationsClient implements api_integrations.ClientService for testing fetchIOCsFromAnomali.
+type mockAPIIntegrationsClient struct {
+	api_integrations.ClientService
+	executeCommandProxyFunc func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error)
+	callCount               int
+}
+
+func (m *mockAPIIntegrationsClient) ExecuteCommandProxy(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+	m.callCount++
+	return m.executeCommandProxyFunc(params, opts...)
+}
+
+// fastAnomaliRetries shrinks the Anomali retry backoff for the duration of a test.
+func fastAnomaliRetries(t *testing.T) {
+	t.Helper()
+	orig := anomaliRetryBackoff
+	anomaliRetryBackoff = time.Millisecond
+	t.Cleanup(func() { anomaliRetryBackoff = orig })
+}
+
+func anomaliOKResponse() *api_integrations.ExecuteCommandProxyOK {
+	return &api_integrations.ExecuteCommandProxyOK{
+		Payload: map[string]interface{}{
+			"objects": []interface{}{
+				map[string]interface{}{"id": float64(1), "itype": "ip", "ip": "1.2.3.4"},
+			},
+			"meta": map[string]interface{}{"total_count": float64(1)},
+		},
+	}
+}
+
+func runFetchIOCs(t *testing.T, ctx context.Context, mock *mockAPIIntegrationsClient) ([]IOC, error) {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	falconClient := &client.CrowdStrikeAPISpecification{APIIntegrations: mock}
+	req := fdk.RequestOf[IngestRequest]{Body: IngestRequest{Type: "ip"}}
+	iocs, _, err := fetchIOCsFromAnomali(ctx, falconClient, req, nil, logger)
+	return iocs, err
+}
+
+func TestFetchIOCsFromAnomali_TransientErrorRetriesThenSucceeds(t *testing.T) {
+	fastAnomaliRetries(t)
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"typed 500 from gofalcon", api_integrations.NewExecuteCommandProxyInternalServerError()},
+		{"typed 429 from gofalcon", api_integrations.NewExecuteCommandProxyTooManyRequests()},
+		{"502 APIError", &runtime.APIError{Code: 502, OperationName: "ExecuteCommandProxy"}},
+		{"503 APIError", &runtime.APIError{Code: 503, OperationName: "ExecuteCommandProxy"}},
+		{"504 APIError", &runtime.APIError{Code: 504, OperationName: "ExecuteCommandProxy"}},
+		{"network error without a status", fmt.Errorf("dial tcp: connection reset by peer")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockAPIIntegrationsClient{}
+			mock.executeCommandProxyFunc = func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+				if mock.callCount == 1 {
+					return nil, tc.err
+				}
+				return anomaliOKResponse(), nil
+			}
+
+			iocs, err := runFetchIOCs(t, context.Background(), mock)
+			if err != nil {
+				t.Fatalf("expected success after retry, got error: %v", err)
+			}
+			if len(iocs) != 1 || iocs[0].IP != "1.2.3.4" {
+				t.Errorf("expected the IOC from the retried call, got %+v", iocs)
+			}
+			if mock.callCount != 2 {
+				t.Errorf("expected 2 calls (1 failure + 1 success), got %d", mock.callCount)
+			}
+		})
+	}
+}
+
+func TestFetchIOCsFromAnomali_ServerErrorStopsAfterTwoRetries(t *testing.T) {
+	fastAnomaliRetries(t)
+	mock := &mockAPIIntegrationsClient{}
+	mock.executeCommandProxyFunc = func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+		return nil, api_integrations.NewExecuteCommandProxyInternalServerError()
+	}
+
+	_, err := runFetchIOCs(t, context.Background(), mock)
+	if err == nil {
+		t.Fatal("expected an error after exhausting server-error retries, got nil")
+	}
+	if !strings.Contains(err.Error(), "API call failed after 2 retries") {
+		t.Errorf("expected the retries-exhausted error, got %v", err)
+	}
+	if mock.callCount != anomaliMaxServerErrorRetries+1 {
+		t.Errorf("expected %d calls, got %d", anomaliMaxServerErrorRetries+1, mock.callCount)
+	}
+}
+
+func TestFetchIOCsFromAnomali_RateLimitGetsFullRetryBudget(t *testing.T) {
+	fastAnomaliRetries(t)
+	mock := &mockAPIIntegrationsClient{}
+	mock.executeCommandProxyFunc = func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+		return nil, api_integrations.NewExecuteCommandProxyTooManyRequests()
+	}
+
+	_, err := runFetchIOCs(t, context.Background(), mock)
+	if err == nil || !strings.Contains(err.Error(), "rate limit exceeded after 5 retries") {
+		t.Fatalf("expected the rate-limit-exhausted error, got %v", err)
+	}
+	if mock.callCount != 6 {
+		t.Errorf("expected 6 calls (1 + 5 retries), got %d", mock.callCount)
+	}
+}
+
+func TestFetchIOCsFromAnomali_ClientErrorFailsWithoutRetry(t *testing.T) {
+	fastAnomaliRetries(t)
+	tests := []struct {
+		name string
+		err  error
+		code int
+	}{
+		{"400", api_integrations.NewExecuteCommandProxyBadRequest(), 400},
+		{"401", api_integrations.NewExecuteCommandProxyUnauthorized(), 401},
+		{"403", api_integrations.NewExecuteCommandProxyForbidden(), 403},
+		{"404", api_integrations.NewExecuteCommandProxyNotFound(), 404},
+		{"501 APIError", &runtime.APIError{Code: 501, OperationName: "ExecuteCommandProxy"}, 501},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockAPIIntegrationsClient{}
+			mock.executeCommandProxyFunc = func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+				return nil, tc.err
+			}
+
+			_, err := runFetchIOCs(t, context.Background(), mock)
+			want := fmt.Sprintf("Anomali API call failed with status %d", tc.code)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("expected %q, got %v", want, err)
+			}
+			if mock.callCount != 1 {
+				t.Errorf("expected exactly 1 call for a non-retryable status, got %d", mock.callCount)
+			}
+		})
+	}
+}
+
+func TestFetchIOCsFromAnomali_ContextCancelledDuringBackoff(t *testing.T) {
+	// Keep the real 5s backoff so a 50ms context expires while the retry waits.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	mock := &mockAPIIntegrationsClient{}
+	mock.executeCommandProxyFunc = func(params *api_integrations.ExecuteCommandProxyParams, opts ...api_integrations.ClientOption) (*api_integrations.ExecuteCommandProxyOK, error) {
+		return nil, api_integrations.NewExecuteCommandProxyInternalServerError()
+	}
+
+	start := time.Now()
+	_, err := runFetchIOCs(t, ctx, mock)
+	if err == nil || !strings.Contains(err.Error(), "context cancelled during retry backoff") {
+		t.Fatalf("expected cancellation during backoff, got %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected the error to wrap context.DeadlineExceeded, got %v", err)
+	}
+	if mock.callCount != 1 {
+		t.Errorf("expected exactly 1 attempt before the context expired, got %d", mock.callCount)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("expected the backoff to stop when the context expired, waited %v", elapsed)
+	}
+}
+
+func TestAnomaliBackoff_DoublesAndCapsAt60s(t *testing.T) {
+	tests := []struct {
+		attempt int
+		base    time.Duration
+	}{
+		{0, 5 * time.Second},
+		{1, 10 * time.Second},
+		{2, 20 * time.Second},
+		{3, 40 * time.Second},
+		{4, 60 * time.Second},
+		{6, 60 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("attempt %d", tc.attempt), func(t *testing.T) {
+			// Jitter adds up to 40% of the 5s base backoff, so at most 2s.
+			for i := 0; i < 20; i++ {
+				got := anomaliBackoff(tc.attempt)
+				if got < tc.base || got > tc.base+2*time.Second {
+					t.Fatalf("anomaliBackoff(%d) = %v, want between %v and %v", tc.attempt, got, tc.base, tc.base+2*time.Second)
+				}
+			}
+		})
+	}
+}
+
+func TestErrStatusCode(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"runtime.APIError", &runtime.APIError{Code: 503}, 503},
+		{"typed gofalcon 429", api_integrations.NewExecuteCommandProxyTooManyRequests(), 429},
+		{"typed gofalcon 401", api_integrations.NewExecuteCommandProxyUnauthorized(), 401},
+		{"plain error", fmt.Errorf("boom"), 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := errStatusCode(tc.err); got != tc.want {
+				t.Errorf("errStatusCode() = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

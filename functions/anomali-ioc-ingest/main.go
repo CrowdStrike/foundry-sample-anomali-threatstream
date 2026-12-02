@@ -187,20 +187,66 @@ type IngestJob struct {
 	Parameters       map[string]interface{} `json:"parameters"`
 }
 
-// isRetryableError checks if an API error is transient and should be retried.
-// Retryable: 429 (rate limited), 500 (internal/proxy error), 503 (service unavailable).
-func isRetryableError(err error) bool {
+// errStatusCode returns the HTTP status code carried by a gofalcon error, or 0 if
+// there isn't one. gofalcon returns typed errors (for example
+// *api_integrations.ExecuteCommandProxyTooManyRequests) for the status codes its
+// spec declares and *runtime.APIError for everything else; both expose the code.
+func errStatusCode(err error) int {
 	if apiErr, ok := err.(*runtime.APIError); ok {
-		switch apiErr.Code {
-		case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable:
-			return true
-		}
+		return apiErr.Code
+	}
+	if coder, ok := err.(interface{ Code() int }); ok {
+		return coder.Code()
+	}
+	return 0
+}
+
+// isRetryableStatus reports whether an HTTP status is a transient error worth retrying:
+// 429 (rate limited) or a 500/502/503/504 server or proxy error.
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
 	}
 	return false
 }
 
+// isRetryableError checks if an API error is transient and should be retried.
+func isRetryableError(err error) bool {
+	return isRetryableStatus(errStatusCode(err))
+}
+
+// anomaliRetryBackoff is the base backoff before an Anomali API retry; it doubles each
+// attempt and is capped at 60s. Tests shrink it so retry paths run quickly.
+var anomaliRetryBackoff = 5 * time.Second
+
+// anomaliMaxServerErrorRetries bounds retries for 5xx errors, which get fewer retries
+// than rate limits so a failing page doesn't use up most of the fetch time budget.
+const anomaliMaxServerErrorRetries = 2
+
+// anomaliBackoff returns the wait before retry number attempt+1: exponential backoff
+// capped at 60s, plus up to 40% of the base backoff as jitter.
+func anomaliBackoff(attempt int) time.Duration {
+	backoff := anomaliRetryBackoff * time.Duration(1<<uint(attempt))
+	if backoff > 60*time.Second {
+		backoff = 60 * time.Second
+	}
+	return backoff + time.Duration(rand.Float64()*0.4*float64(anomaliRetryBackoff))
+}
+
+// sleepOrCancel waits for d, returning an error if ctx is done first.
+func sleepOrCancel(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("context cancelled during retry backoff: %w", ctx.Err())
+	case <-time.After(d):
+		return nil
+	}
+}
+
 // callWithRetry executes an API call with retry logic for transient errors.
-// It retries on 429, 500, and 503 errors with exponential backoff.
+// It retries on 429, 500, 502, 503, and 504 errors with exponential backoff.
 func callWithRetry[T any](ctx context.Context, logger *slog.Logger, description string, maxRetries int, fn func() (T, error)) (T, error) {
 	var zero T
 	for attempt := 1; attempt <= maxRetries; attempt++ {
@@ -1230,13 +1276,11 @@ func fetchIOCsFromAnomali(ctx context.Context, falconClient *client.CrowdStrikeA
 								if errMap, ok := errItem.(map[string]interface{}); ok {
 									if code, ok := errMap["code"].(float64); ok && int(code) == http.StatusTooManyRequests {
 										if attempt < maxRetries {
-											backoffBase := 5 * (1 << uint(attempt))
-											retryAfter := float64(backoffBase) + rand.Float64()*2
-											logger.Warn("Rate limited (207 Multi-Status), retrying", "retry_after", retryAfter)
-											select {
-											case <-ctx.Done():
-												return nil, nil, fmt.Errorf("context cancelled during 207 retry backoff: %w", ctx.Err())
-											case <-time.After(time.Duration(retryAfter * float64(time.Second))):
+											wait := anomaliBackoff(attempt)
+											logger.Warn("Rate limited (207 Multi-Status), retrying", "retry_after", wait.String(),
+												"retry", fmt.Sprintf("%d/%d", attempt+1, maxRetries))
+											if err := sleepOrCancel(ctx, wait); err != nil {
+												return nil, nil, err
 											}
 											continue
 										}
@@ -1249,37 +1293,35 @@ func fetchIOCsFromAnomali(ctx context.Context, falconClient *client.CrowdStrikeA
 					// Successfully parsed 207 response with IOC data
 					return iocs, meta, nil
 				}
-
-				// Check for rate limiting (429) errors - use exponential backoff
-				if apiErr.Code == http.StatusTooManyRequests {
-					if attempt < maxRetries {
-						backoffBase := 5 * (1 << uint(attempt))
-						retryAfter := float64(backoffBase) + rand.Float64()*2
-						logger.Warn("Rate limited, retrying", "error", err, "retry_after", retryAfter, "attempt", attempt+1)
-						select {
-						case <-ctx.Done():
-							return nil, nil, fmt.Errorf("context cancelled during retry backoff: %w", ctx.Err())
-						case <-time.After(time.Duration(retryAfter * float64(time.Second))):
-						}
-						continue
-					}
-					return nil, nil, fmt.Errorf("rate limit exceeded after %d retries: %w", maxRetries, err)
-				}
 			}
 
-			// For other errors, retry with backoff
-			if attempt < maxRetries {
-				backoffBase := 5 * (1 << uint(attempt))
-				retryAfter := float64(backoffBase) + rand.Float64()*2
-				logger.Warn("API call failed, retrying", "error", err, "retry_after", retryAfter)
-				select {
-				case <-ctx.Done():
-					return nil, nil, fmt.Errorf("context cancelled during retry backoff: %w", ctx.Err())
-				case <-time.After(time.Duration(retryAfter * float64(time.Second))):
+			// Retry only transient errors. Rate limits get the full retry budget;
+			// server errors get fewer. Any other HTTP status (400, 401, 403, 404, ...)
+			// won't fix itself, so fail now instead of waiting through the backoff.
+			// Errors without a status (network failures, timeouts) are retried like 5xx.
+			status := errStatusCode(err)
+			retriesAllowed := anomaliMaxServerErrorRetries
+			switch {
+			case status == http.StatusTooManyRequests:
+				retriesAllowed = maxRetries
+			case status != 0 && !isRetryableStatus(status):
+				return nil, nil, fmt.Errorf("Anomali API call failed with status %d: %w", status, err)
+			}
+
+			if attempt < retriesAllowed {
+				wait := anomaliBackoff(attempt)
+				logger.Warn("Anomali API call failed, retrying",
+					"error", err, "status", status, "retry_after", wait.String(),
+					"retry", fmt.Sprintf("%d/%d", attempt+1, retriesAllowed))
+				if err := sleepOrCancel(ctx, wait); err != nil {
+					return nil, nil, err
 				}
 				continue
 			}
-			return nil, nil, fmt.Errorf("API call failed after %d retries: %w", maxRetries, err)
+			if status == http.StatusTooManyRequests {
+				return nil, nil, fmt.Errorf("rate limit exceeded after %d retries: %w", retriesAllowed, err)
+			}
+			return nil, nil, fmt.Errorf("API call failed after %d retries: %w", retriesAllowed, err)
 		}
 
 		// Parse response - ExecuteCommandProxy returns the API response directly
@@ -1294,14 +1336,11 @@ func fetchIOCsFromAnomali(ctx context.Context, falconClient *client.CrowdStrikeA
 					if errMap, ok := errItem.(map[string]interface{}); ok {
 						if code, ok := errMap["code"].(float64); ok && int(code) == http.StatusTooManyRequests {
 							if attempt < maxRetries {
-								backoffBase := 5 * (1 << uint(attempt))
-								retryAfter := float64(backoffBase) + rand.Float64()*2
-								logger.Warn("Rate limited (207 Multi-Status), retrying", "retry_after", retryAfter)
-								// Context-aware sleep - allows cancellation during backoff
-								select {
-								case <-ctx.Done():
-									return nil, nil, fmt.Errorf("context cancelled during 207 retry backoff: %w", ctx.Err())
-								case <-time.After(time.Duration(retryAfter * float64(time.Second))):
+								wait := anomaliBackoff(attempt)
+								logger.Warn("Rate limited (207 Multi-Status), retrying", "retry_after", wait.String(),
+									"retry", fmt.Sprintf("%d/%d", attempt+1, maxRetries))
+								if err := sleepOrCancel(ctx, wait); err != nil {
+									return nil, nil, err
 								}
 								continue
 							}

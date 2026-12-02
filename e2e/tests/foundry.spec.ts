@@ -9,8 +9,11 @@ test.describe('Anomali Threatstream E2E Tests', () => {
     expect(isInstalled).toBe(true);
   });
 
-  test('should have anomali-ioc-ingest function endpoint available', async ({ appManagerPage }) => {
+  test('should list the anomali-ioc-ingest function in App Manager', async ({ page, appManagerPage, appName }) => {
     await appManagerPage.goto();
+    await page.getByTestId('custom-apps-list').getByText(appName, { exact: true }).click();
+
+    await expect(page.getByRole('row').filter({ hasText: 'anomali-ioc-ingest' }).first()).toBeVisible();
   });
 
   test('should verify "Anomali Threat Intelligence Ingest" workflow exists', async ({ workflowsPage }) => {
@@ -23,15 +26,12 @@ test.describe('Anomali Threatstream E2E Tests', () => {
     await workflowsPage.verifyWorkflowRenders('Anomali Threat Intelligence Ingest');
   });
 
-  test('should verify scheduled workflow details are accessible', async ({ page, workflowsPage }) => {
+  test('should show the ingest workflow with a scheduled trigger', async ({ page, workflowsPage }) => {
     await workflowsPage.navigateToWorkflows();
     await workflowsPage.searchWorkflow('Anomali Threat Intelligence Ingest');
 
-    const workflowLink = page.getByRole('link', { name: /Anomali.*Intelligence.*Ingest/i });
-    await workflowLink.click();
-    await page.waitForLoadState('domcontentloaded');
-
-    const workflowDetailsIndicator = page.getByText(/Schedule|Trigger|Configuration/).first();
-    await expect(workflowDetailsIndicator).toBeVisible({ timeout: 10000 });
+    // The workflow list shows each workflow's trigger type; this one runs on a schedule.
+    const workflowRow = page.getByRole('row').filter({ has: page.getByRole('link', { name: /Anomali.*Intelligence.*Ingest/i }) });
+    await expect(workflowRow).toContainText('Scheduled');
   });
 });
