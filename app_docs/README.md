@@ -4,9 +4,11 @@ Provides automated threat intelligence ingestion from Anomali ThreatStream APIs 
 
 ## Prerequisites
 
-- **Subscriptions**: Falcon Next-Gen SIEM
-- **Access**: App Developer or Falcon Administrator role
-- **Credentials**: Anomali ThreatStream API key
+- **Subscriptions**: Falcon Next-Gen SIEM, which stores the lookup files this app creates. Falcon Next-Gen SIEM, Falcon Foundry, Falcon Insight, or Charlotte Agentic SOAR lets you [install Falcon Foundry apps](https://docs.crowdstrike.com/access?ft:originId=y3b1305d). The base [execution entitlement tier](https://docs.crowdstrike.com/access?ft:originId=oe5fed33) includes 10,000 action executions a month, and the hourly workflow uses some of them on every run.
+- **Scopes**: The app requests `ngsiem-lookup-files:read` and `ngsiem-lookup-files:write` to check for and update its lookup files, and `humio-auth-proxy:read` and `humio-auth-proxy:write` to upload them to your Falcon Next-Gen SIEM repository.
+- **Roles**: App User, App Developer, or Falcon Administrator can install the app. The app defines no roles of its own, so anyone in your CID can use it once it's installed.
+- **Credentials**: An Anomali ThreatStream account, its API URL (for example, `https://api.threatstream.com`), and an API key in `email:key` format. You enter these when you install the app.
+- **Network**: Your ThreatStream API URL must be reachable from the Falcon cloud.
 
 ## Setup
 
